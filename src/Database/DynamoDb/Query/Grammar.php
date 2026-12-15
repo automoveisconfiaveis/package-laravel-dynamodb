@@ -4,6 +4,7 @@ namespace AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Query;
 
 use AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Eloquent\Model as DynamoDbModel;
 use AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Index\IndexResolver;
+use AutomoveisConfiaveis\LaravelDynamoDb\Exceptions\UnsupportedOperationException;
 use Illuminate\Database\Query\Builder as BaseBuilder;
 use Illuminate\Database\Query\Grammars\Grammar as BaseGrammar;
 
@@ -116,6 +117,12 @@ class Grammar extends BaseGrammar
         $prefix = $from.'.';
 
         foreach ($query->wheres as $i => $where) {
+            if (($where['type'] ?? null) === 'Nested') {
+                $this->stripTableQualifierFromWheres($where['query']);
+
+                continue;
+            }
+
             $column = $where['column'] ?? null;
 
             if (is_string($column) && str_starts_with($column, $prefix)) {
@@ -410,7 +417,7 @@ class Grammar extends BaseGrammar
         $keyColumns = array_map(fn ($kc) => $kc['column'], $keyConditions);
 
         return array_filter($query->wheres, function ($where) use ($keyColumns) {
-            return ! in_array($where['column'], $keyColumns);
+            return ! in_array($where['column'] ?? null, $keyColumns, true);
         });
     }
 
@@ -502,9 +509,13 @@ class Grammar extends BaseGrammar
     /**
      * Compile where clauses to FilterExpression for DynamoDB.
      *
+     * O `boolean` das cláusulas (and/or) só vale dentro de um grupo `where(fn ($q) => ...)`. No
+     * primeiro nível tudo é unido por AND, porque parte das condições vira KeyConditionExpression.
+     *
      * @param  int  $baseCounter  Contador base para evitar conflitos com KeyConditionExpression
+     * @param  bool  $insideGroup  Compilando o conteúdo de um grupo aninhado
      */
-    protected function compileWheresForDynamoDb(BaseBuilder $query, int $baseCounter = 0): array
+    protected function compileWheresForDynamoDb(BaseBuilder $query, int $baseCounter = 0, bool $insideGroup = false): array
     {
         $expression = [];
         $attributeNames = [];
@@ -591,14 +602,52 @@ class Grammar extends BaseGrammar
                     $attributeNames[$nameKey] = $where['column'];
                     $attributeValues[$valueKey] = null;
                     break;
+
+                case 'Nested':
+                    // O grupo continua a numeração dos placeholders para não repetir #attrN/:valN.
+                    $group = $this->compileWheresForDynamoDb($where['query'], $counter - 1, true);
+                    $counter = $group['counter'];
+                    $expression[] = "({$group['expression']})";
+                    $attributeNames = array_merge($attributeNames, $group['attributeNames']);
+                    $attributeValues = array_merge($attributeValues, $group['attributeValues']);
+                    break;
+
+                default:
+                    // Dentro de um OR, ignorar a condição mudaria o resultado sem nenhum aviso.
+                    if ($insideGroup) {
+                        throw new UnsupportedOperationException(
+                            "Cláusula where do tipo [{$where['type']}] não é suportada dentro de um grupo no DynamoDB."
+                        );
+                    }
             }
         }
 
         return [
-            'expression' => implode(' AND ', $expression),
+            'expression' => $insideGroup
+                ? $this->joinByBoolean($expression, array_values($query->wheres))
+                : implode(' AND ', $expression),
             'attributeNames' => $attributeNames,
             'attributeValues' => $attributeValues,
+            'counter' => $counter,
         ];
+    }
+
+    /**
+     * Une as expressões de um grupo pelo `boolean` de cada cláusula (AND tem precedência, como no SQL).
+     *
+     * @param  list<string>  $expressions
+     * @param  list<array<string, mixed>>  $wheres
+     */
+    protected function joinByBoolean(array $expressions, array $wheres): string
+    {
+        $joined = '';
+
+        foreach ($expressions as $i => $expression) {
+            $boolean = str_starts_with(strtolower($wheres[$i]['boolean'] ?? 'and'), 'or') ? 'OR' : 'AND';
+            $joined .= $i === 0 ? $expression : " {$boolean} {$expression}";
+        }
+
+        return $joined;
     }
 
     /**

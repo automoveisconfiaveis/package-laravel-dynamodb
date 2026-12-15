@@ -8,6 +8,8 @@ e o projeto segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ## [Unreleased]
 
 ### Added
+- Grupos `where(fn ($q) => $q->where(...)->orWhere(...))` viram `FilterExpression` com `OR`. Antes o
+  grupo era descartado em silêncio. Fora de um grupo, as condições continuam unidas por `AND`.
 - Hierarquia de exceções própria em `AutomoveisConfiaveis\LaravelDynamoDb\Exceptions`
   (`DynamoDbException`, `MissingKeyException`, `UnsupportedOperationException`,
   `InvalidQueryException`).
