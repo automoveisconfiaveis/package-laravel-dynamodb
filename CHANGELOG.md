@@ -8,8 +8,13 @@ e o projeto segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 ## [Unreleased]
 
 ### Added
-- Grupos `where(fn ($q) => $q->where(...)->orWhere(...))` viram `FilterExpression` com `OR`. Antes o
-  grupo era descartado em silêncio. Fora de um grupo, as condições continuam unidas por `AND`.
+- Grupos `where(fn ($q) => $q->where(...)->orWhere(...))` viram `FilterExpression` com `OR`, e
+  `whereNot(fn)` vira `NOT (...)`. Antes o grupo era descartado em silêncio ou, quando era o único filtro
+  além da chave, gerava erro. Fora de um grupo, as condições continuam unidas por `AND`.
+- `where(['id' => 1, 'a' => 2])` e grupos só com `AND` passam a usar a chave e os índices, como o `where`
+  encadeado.
+- Cláusula ou operador não suportado dentro de um grupo (`whereBetween`, `whereNotIn`, `<>`...) lança
+  `UnsupportedOperationException`. O grupo não pode usar a chave do índice consultado: o DynamoDB recusa.
 - Hierarquia de exceções própria em `AutomoveisConfiaveis\LaravelDynamoDb\Exceptions`
   (`DynamoDbException`, `MissingKeyException`, `UnsupportedOperationException`,
   `InvalidQueryException`).
