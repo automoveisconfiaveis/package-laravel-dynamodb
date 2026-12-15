@@ -243,6 +243,13 @@ class IndexResolver
                 continue;
             }
 
+            // Grupo where(fn) vai inteiro para FilterExpression: pode ter OR, que a KeyCondition não aceita
+            if ($where['type'] === 'Nested') {
+                $filterConditions[] = $where;
+
+                continue;
+            }
+
             if ($where['type'] !== 'Basic') {
                 continue;
             }

@@ -4,6 +4,7 @@ namespace AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Query;
 
 use AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Eloquent\Model as DynamoDbModel;
 use AutomoveisConfiaveis\LaravelDynamoDb\Database\DynamoDb\Index\IndexResolver;
+use AutomoveisConfiaveis\LaravelDynamoDb\Exceptions\UnsupportedOperationException;
 use Illuminate\Database\Query\Builder as BaseBuilder;
 use Illuminate\Database\Query\Grammars\Grammar as BaseGrammar;
 
@@ -67,6 +68,7 @@ class Grammar extends BaseGrammar
         // então removemos o prefixo da tabela das cláusulas where antes de resolver a
         // operação — sem isso, find() não casa a partition key e cai em Scan.
         $this->stripTableQualifierFromWheres($query);
+        $query->wheres = $this->flattenAndGroups($query->wheres);
 
         // Determinar qual operação usar (GetItem, Query, Scan)
         $operation = $this->determineOperation($query);
@@ -116,12 +118,64 @@ class Grammar extends BaseGrammar
         $prefix = $from.'.';
 
         foreach ($query->wheres as $i => $where) {
+            if (($where['type'] ?? null) === 'Nested') {
+                $this->stripTableQualifierFromWheres($where['query']);
+
+                continue;
+            }
+
             $column = $where['column'] ?? null;
 
             if (is_string($column) && str_starts_with($column, $prefix)) {
                 $query->wheres[$i]['column'] = substr($column, strlen($prefix));
             }
         }
+    }
+
+    /**
+     * Sobe para o primeiro nível os grupos que só têm AND.
+     *
+     * O Laravel também gera grupo em where(['id' => 1, 'a' => 2]). Sem isto a chave ficaria escondida
+     * no grupo e a consulta viraria Scan. Grupo com OR, NOT ou cláusula não suportada continua inteiro.
+     */
+    protected function flattenAndGroups(array $wheres): array
+    {
+        $flat = [];
+
+        foreach ($wheres as $where) {
+            if ($where['type'] === 'Nested' && $where['boolean'] === 'and' && $this->isPlainAndGroup($where['query']->wheres)) {
+                array_push($flat, ...$this->flattenAndGroups($where['query']->wheres));
+
+                continue;
+            }
+
+            $flat[] = $where;
+        }
+
+        return $flat;
+    }
+
+    protected function isPlainAndGroup(array $wheres): bool
+    {
+        foreach (array_values($wheres) as $i => $where) {
+            // O conector da primeira cláusula não tem efeito, a não ser pela negação
+            $plain = $where['boolean'] === 'and' || ($i === 0 && $where['boolean'] === 'or');
+
+            if (! $plain || ! $this->isSupportedInGroup($where)) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    protected function isSupportedInGroup(array $where): bool
+    {
+        return match ($where['type']) {
+            'Basic' => in_array($where['operator'], ['=', '==', '===', '!=', '<', '<=', '>', '>=', 'like'], true),
+            'In', 'Null', 'NotNull', 'Nested' => true,
+            default => false,
+        };
     }
 
     /**
@@ -410,7 +464,7 @@ class Grammar extends BaseGrammar
         $keyColumns = array_map(fn ($kc) => $kc['column'], $keyConditions);
 
         return array_filter($query->wheres, function ($where) use ($keyColumns) {
-            return ! in_array($where['column'], $keyColumns);
+            return ! in_array($where['column'] ?? null, $keyColumns, true);
         });
     }
 
@@ -502,9 +556,13 @@ class Grammar extends BaseGrammar
     /**
      * Compile where clauses to FilterExpression for DynamoDB.
      *
+     * O `boolean` das cláusulas (and/or) só vale dentro de um grupo `where(fn ($q) => ...)`. No
+     * primeiro nível tudo é unido por AND, porque parte das condições vira KeyConditionExpression.
+     *
      * @param  int  $baseCounter  Contador base para evitar conflitos com KeyConditionExpression
+     * @param  bool  $insideGroup  Compilando o conteúdo de um grupo aninhado
      */
-    protected function compileWheresForDynamoDb(BaseBuilder $query, int $baseCounter = 0): array
+    protected function compileWheresForDynamoDb(BaseBuilder $query, int $baseCounter = 0, bool $insideGroup = false): array
     {
         $expression = [];
         $attributeNames = [];
@@ -515,6 +573,14 @@ class Grammar extends BaseGrammar
             $counter++;
             $nameKey = "#attr{$counter}";
             $valueKey = ":val{$counter}";
+
+            // Dentro de um grupo, ignorar ou trocar a condição mudaria o resultado sem nenhum aviso.
+            if ($insideGroup && ! $this->isSupportedInGroup($where)) {
+                throw new UnsupportedOperationException(
+                    "Cláusula where do tipo [{$where['type']}]".(isset($where['operator']) ? " com operador [{$where['operator']}]" : '')
+                    .' não é suportada dentro de um grupo no DynamoDB.'
+                );
+            }
 
             switch ($where['type']) {
                 case 'Basic':
@@ -560,7 +626,10 @@ class Grammar extends BaseGrammar
 
                     if (empty($values)) {
                         // IN vazio nunca casa: mantém o comportamento do SQL (nenhum resultado)
-                        $expression[] = 'attribute_not_exists('.$nameKey.')';
+                        // Dentro de um OR, só attribute_not_exists traria os itens sem o atributo.
+                        $expression[] = $insideGroup
+                            ? "(attribute_exists({$nameKey}) AND attribute_not_exists({$nameKey}))"
+                            : "attribute_not_exists({$nameKey})";
                         $attributeNames[$nameKey] = $where['column'];
                         break;
                     }
@@ -591,14 +660,57 @@ class Grammar extends BaseGrammar
                     $attributeNames[$nameKey] = $where['column'];
                     $attributeValues[$valueKey] = null;
                     break;
+
+                case 'Nested':
+                    // O grupo continua a numeração dos placeholders para não repetir #attrN/:valN.
+                    $group = $this->compileWheresForDynamoDb($where['query'], $counter - 1, true);
+                    $counter = $group['counter'];
+                    // Dentro de outro grupo, quem aplica o NOT é o joinByBoolean.
+                    $negated = ! $insideGroup && str_ends_with(strtolower($where['boolean']), 'not');
+                    $expression[] = ($negated ? 'NOT ' : '').$this->wrapInParentheses($group['expression']);
+                    $attributeNames = array_merge($attributeNames, $group['attributeNames']);
+                    $attributeValues = array_merge($attributeValues, $group['attributeValues']);
+                    break;
             }
         }
 
         return [
-            'expression' => implode(' AND ', $expression),
+            'expression' => $insideGroup
+                ? $this->joinByBoolean($expression, array_values($query->wheres))
+                : implode(' AND ', $expression),
             'attributeNames' => $attributeNames,
             'attributeValues' => $attributeValues,
+            'counter' => $counter,
         ];
+    }
+
+    /**
+     * Une as expressões de um grupo pelo `boolean` de cada cláusula: and, or, "and not" ou "or not".
+     *
+     * @param  list<string>  $expressions
+     * @param  list<array<string, mixed>>  $wheres
+     */
+    protected function joinByBoolean(array $expressions, array $wheres): string
+    {
+        $joined = '';
+
+        foreach ($expressions as $i => $expression) {
+            $connector = strtolower($wheres[$i]['boolean']);
+            $boolean = str_starts_with($connector, 'or') ? 'OR' : 'AND';
+            $expression = str_ends_with($connector, 'not') ? 'NOT '.$this->wrapInParentheses($expression) : $expression;
+            $joined .= $i === 0 ? $expression : " {$boolean} {$expression}";
+        }
+
+        return $joined;
+    }
+
+    /**
+     * Envolve em parênteses só quando a expressão ainda não está toda dentro de um par: o DynamoDB
+     * recusa "((...))" com "The expression has redundant parentheses".
+     */
+    protected function wrapInParentheses(string $expression): string
+    {
+        return preg_match('/^(\((?:[^()]++|(?1))*\))$/', $expression) === 1 ? $expression : "({$expression})";
     }
 
     /**
